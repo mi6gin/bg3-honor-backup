@@ -7,7 +7,7 @@ BG3 Honor Mode Save Backup Watcher (Universal, Windows)
 - При запуске сразу копирует Savegames в Documents\\HonorLow\\<время>\\Savegames.
 - Каждые 5 минут проверяет обновления относительно последнего снимка и при изменениях
   создаёт новую копию с текущим временем.
-- Каждые 7 минут, когда активно окно игры (bg3.exe / bg3_dx11.exe), сам нажимает F5
+- Каждые 5 минут, когда активно окно игры (bg3.exe / bg3_dx11.exe), сам нажимает F5
   для быстрого сохранения и сразу делает бэкап обновлённого сейва.
 - Мгновенно перехватывает ручное нажатие F5 через WinAPI WH_KEYBOARD_LL и вне очереди
   делает бэкап.
@@ -32,7 +32,7 @@ from pathlib import Path
 VK_F5 = 0x74
 SCANCODE_F5 = 0x3F
 DEFAULT_INTERVAL_SECONDS = 300         # 5 минут (пассивная проверка папки)
-DEFAULT_AUTO_F5_SECONDS = 420          # 7 минут (автонажатие F5 в активной игре)
+DEFAULT_AUTO_F5_SECONDS = 300          # 5 минут (автонажатие F5 в активной игре)
 F5_WAIT_TIMEOUT_SECONDS = 25.0         # сколько секунд ждать появления/изменения сейва после F5
 STABILITY_SECONDS = 2.0                # сколько секунд файлы должны не меняться перед копированием
 POLL_SLEEP_SECONDS = 0.05              # шаг основного цикла (50 мс)
@@ -295,6 +295,9 @@ def send_f5_keypress() -> bool:
     return sent_down == 1 and sent_up == 1
 
 
+_status_line_active = False
+
+
 def now_str() -> str:
     return datetime.now().strftime("%H:%M:%S")
 
@@ -303,7 +306,37 @@ def folder_timestamp() -> str:
     return datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
 
 
+def format_mmss(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    mins, secs = divmod(total, 60)
+    return f"{mins:02d}:{secs:02d}"
+
+
+def clear_status_line() -> None:
+    global _status_line_active
+    if _status_line_active:
+        print("\r" + " " * 90 + "\r", end="", flush=True)
+        _status_line_active = False
+
+
+def render_status_line(bg3_active: bool, auto_f5_left: float | None, check_left: float) -> None:
+    global _status_line_active
+    bg3_text = "АКТИВНА" if bg3_active else "на паузе"
+    if auto_f5_left is None:
+        f5_text = "выкл"
+    else:
+        f5_text = f"через {format_mmss(auto_f5_left)}"
+    line = (
+        f"[{now_str()}] BG3: {bg3_text:<8} | "
+        f"Авто-F5: {f5_text:<11} | "
+        f"Проверка папки: через {format_mmss(check_left)}"
+    )
+    print(f"\r{line:<90}", end="", flush=True)
+    _status_line_active = True
+
+
 def log(msg: str) -> None:
+    clear_status_line()
     print(f"[{now_str()}] {msg}", flush=True)
 
 
@@ -429,7 +462,7 @@ def parse_args() -> argparse.Namespace:
         "--auto-f5-interval",
         type=float,
         default=DEFAULT_AUTO_F5_SECONDS,
-        help="Интервал автонажатия F5 при активной игре в секундах (по умолчанию: 420 = 7 минут).",
+        help="Интервал автонажатия F5 при активной игре в секундах (по умолчанию: 300 = 5 минут).",
     )
     parser.add_argument(
         "--no-auto-f5",
@@ -514,6 +547,7 @@ def main() -> int:
     next_check = now + interval
     active_game_seconds = 0.0
     last_loop_tick = now
+    last_status_render = 0.0
     was_bg3_active = False
     last_f5_time = 0.0
 
@@ -534,6 +568,12 @@ def main() -> int:
                 if bg3_active:
                     active_game_seconds += dt
 
+            # Обновление живого таймера в консоли раз в секунду
+            if now - last_status_render >= 1.0:
+                auto_left = (auto_f5_interval - active_game_seconds) if auto_f5_enabled else None
+                render_status_line(bg3_active, auto_left, next_check - now)
+                last_status_render = now
+
             # 1. Мгновенная реакция на физическое нажатие F5 (через WH_KEYBOARD_LL)
             if f5_listener.event.is_set():
                 f5_listener.event.clear()
@@ -549,11 +589,14 @@ def main() -> int:
                     f5_listener.event.clear()
                     last_loop_tick = time.monotonic()
 
-            # 2. Автонажатие F5 раз в 7 минут активной игры
+            # 2. Автонажатие F5 раз в auto_f5_interval активной игры
             if auto_f5_enabled and bg3_active and active_game_seconds >= auto_f5_interval:
                 active_game_seconds = 0.0
                 last_f5_time = time.monotonic()
-                log("[Авто-F5] Прошло 7 мин. в игре — отправляю F5 для быстрого сохранения...")
+                log(
+                    f"[Авто-F5] Прошло {format_mmss(auto_f5_interval)} в игре — "
+                    "отправляю F5 для быстрого сохранения..."
+                )
                 if send_f5_keypress():
                     baseline, did_backup = handle_f5_trigger(
                         save_dir, backup_root, baseline, reason="Авто-F5"
