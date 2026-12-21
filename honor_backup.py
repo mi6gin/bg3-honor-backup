@@ -9,7 +9,8 @@ BG3 Honor Mode Save Backup Watcher (Universal, Windows)
   создаёт новую копию с текущим временем.
 - Каждые 7 минут, когда активно окно игры (bg3.exe / bg3_dx11.exe), сам нажимает F5
   для быстрого сохранения и сразу делает бэкап обновлённого сейва.
-- Отслеживает ручное глобальное нажатие F5 и вне очереди делает бэкап.
+- Мгновенно перехватывает ручное нажатие F5 через WinAPI WH_KEYBOARD_LL и вне очереди
+  делает бэкап.
 
 Зависимости: только стандартная библиотека Python 3 (pip install не требуется).
 """
@@ -23,6 +24,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -33,16 +35,21 @@ DEFAULT_INTERVAL_SECONDS = 300         # 5 минут (пассивная про
 DEFAULT_AUTO_F5_SECONDS = 420          # 7 минут (автонажатие F5 в активной игре)
 F5_WAIT_TIMEOUT_SECONDS = 25.0         # сколько секунд ждать появления/изменения сейва после F5
 STABILITY_SECONDS = 2.0                # сколько секунд файлы должны не меняться перед копированием
-POLL_SLEEP_SECONDS = 0.1               # интервал опроса F5 (100 мс, нулевая нагрузка на ЦП)
+POLL_SLEEP_SECONDS = 0.05              # шаг основного цикла (50 мс)
 F5_DEBOUNCE_SECONDS = 2.0              # защита от дребезга/удержания F5
 BG3_PROCESS_NAMES = {"bg3.exe", "bg3_dx11.exe"}
 
 
-# --- WinAPI структуры для SendInput (корректный размер 40 байт на x64) ---
+# --- WinAPI структуры для SendInput (корректный размер 40 байт на x64) и WH_KEYBOARD_LL ---
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
-KEYEVENTF_SCANCODE = 0x0008
+WH_KEYBOARD_LL = 13
+WM_KEYDOWN = 0x0100
+WM_SYSKEYDOWN = 0x0104
+LLKHF_INJECTED = 0x10
+
 ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+LRESULT = ctypes.c_int64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_int32
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -88,6 +95,84 @@ class INPUT(ctypes.Structure):
         ("type", wintypes.DWORD),
         ("_u", _INPUT_UNION),
     ]
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", wintypes.DWORD),
+        ("scanCode", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+if sys.platform == "win32":
+    _user32 = ctypes.windll.user32
+    _user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
+    _user32.SetWindowsHookExW.restype = wintypes.HHOOK
+    _user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+    _user32.CallNextHookEx.restype = LRESULT
+    _user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+    _user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+    _user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    _user32.GetMessageW.restype = wintypes.BOOL
+    _user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    _user32.PostThreadMessageW.restype = wintypes.BOOL
+
+
+class GlobalF5Listener:
+    """
+    Поток с системным хуком WH_KEYBOARD_LL: мгновенно ловит любое физическое
+    нажатие F5 (даже очень короткое), игнорируя программные нажатия SendInput.
+    """
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self._ready = threading.Event()
+        self._thread_id: int | None = None
+        self._thread: threading.Thread | None = None
+        self._hook_ok = False
+        self._callback_ref: HOOKPROC | None = None
+
+    def start(self) -> bool:
+        if sys.platform != "win32":
+            return False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=2.0)
+        return self._hook_ok
+
+    def _run(self) -> None:
+        self._thread_id = ctypes.windll.kernel32.GetCurrentThreadId()
+
+        def _proc(nCode: int, wParam: int, lParam: int) -> int:
+            if nCode >= 0 and wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                if kb.vkCode == VK_F5 and not (kb.flags & LLKHF_INJECTED):
+                    self.event.set()
+            return _user32.CallNextHookEx(None, nCode, wParam, lParam)
+
+        self._callback_ref = HOOKPROC(_proc)
+        hook = _user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._callback_ref, None, 0)
+        self._hook_ok = bool(hook)
+        self._ready.set()
+        if not hook:
+            return
+
+        msg = wintypes.MSG()
+        try:
+            while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                pass
+        finally:
+            _user32.UnhookWindowsHookEx(hook)
+
+    def stop(self) -> None:
+        if sys.platform == "win32" and self._thread_id is not None:
+            WM_QUIT = 0x0012
+            _user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
 
 
 def is_admin() -> bool:
@@ -191,27 +276,21 @@ def is_bg3_foreground() -> bool:
 
 
 def send_f5_keypress() -> bool:
-    """Отправляет физический скан-код нажатия F5 активному окну через WinAPI SendInput."""
+    """Отправляет нажатие F5 (виртуальный код + аппаратный скан-код) через WinAPI SendInput."""
     if sys.platform != "win32":
         return False
 
     down = INPUT(
         type=INPUT_KEYBOARD,
-        ki=KEYBDINPUT(wVk=0, wScan=SCANCODE_F5, dwFlags=KEYEVENTF_SCANCODE, time=0, dwExtraInfo=0),
+        ki=KEYBDINPUT(wVk=VK_F5, wScan=SCANCODE_F5, dwFlags=0, time=0, dwExtraInfo=0),
     )
     up = INPUT(
         type=INPUT_KEYBOARD,
-        ki=KEYBDINPUT(
-            wVk=0,
-            wScan=SCANCODE_F5,
-            dwFlags=KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP,
-            time=0,
-            dwExtraInfo=0,
-        ),
+        ki=KEYBDINPUT(wVk=VK_F5, wScan=SCANCODE_F5, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0),
     )
 
     sent_down = ctypes.windll.user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(INPUT))
-    time.sleep(0.06)
+    time.sleep(0.08)
     sent_up = ctypes.windll.user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(INPUT))
     return sent_down == 1 and sent_up == 1
 
@@ -308,13 +387,6 @@ def make_backup(save_dir: Path, backup_root: Path, reason: str) -> Path:
                 time.sleep(1.5)
 
     raise RuntimeError(f"Не удалось скопировать Savegames после 3 попыток: {last_err}")
-
-
-def is_f5_pressed() -> bool:
-    """Проверяет состояние клавиши F5 на Windows через WinAPI GetAsyncKeyState."""
-    if sys.platform != "win32":
-        return False
-    return bool(ctypes.windll.user32.GetAsyncKeyState(VK_F5) & 0x8000)
 
 
 def handle_f5_trigger(
@@ -414,7 +486,7 @@ def main() -> int:
     print(f"  Права    : {admin_label}")
     print(f"  Источник : {save_dir}")
     print(f"  Бэкапы   : {backup_root}")
-    print(f"  Проверка : каждые {int(interval)} сек. (+ мгновенная реакция на F5)")
+    print(f"  Проверка : каждые {int(interval)} сек. (+ мгновенный перехват F5)")
     print(f"  Авто-F5  : {auto_f5_label}")
     print("  Выход    : Ctrl+C")
     print("=" * 68)
@@ -432,14 +504,17 @@ def main() -> int:
     if args.once:
         return 0
 
+    f5_listener = GlobalF5Listener()
+    if f5_listener.start():
+        log("[Хук] Глобальный перехват F5 активен.")
+    else:
+        log("[Хук] Внимание: не удалось установить хук клавиатуры F5.")
+
     now = time.monotonic()
     next_check = now + interval
-    # Считаем время активной игры (накопленные секунды, пока BG3 на переднем плане)
     active_game_seconds = 0.0
     last_loop_tick = now
     was_bg3_active = False
-
-    f5_was_down = is_f5_pressed()
     last_f5_time = 0.0
 
     try:
@@ -459,17 +534,20 @@ def main() -> int:
                 if bg3_active:
                     active_game_seconds += dt
 
-            # 1. Проверка ручного глобального нажатия F5
-            f5_down = is_f5_pressed()
-            if f5_down and not f5_was_down and (now - last_f5_time >= F5_DEBOUNCE_SECONDS):
-                last_f5_time = now
-                log("[F5] Обнаружено ручное нажатие F5.")
-                baseline, did_backup = handle_f5_trigger(save_dir, backup_root, baseline, reason="F5")
-                if did_backup:
-                    next_check = time.monotonic() + interval
-                    active_game_seconds = 0.0
-                last_loop_tick = time.monotonic()
-            f5_was_down = f5_down
+            # 1. Мгновенная реакция на физическое нажатие F5 (через WH_KEYBOARD_LL)
+            if f5_listener.event.is_set():
+                f5_listener.event.clear()
+                if now - last_f5_time >= F5_DEBOUNCE_SECONDS:
+                    last_f5_time = now
+                    log("[F5] Обнаружено ручное нажатие F5.")
+                    baseline, did_backup = handle_f5_trigger(
+                        save_dir, backup_root, baseline, reason="F5"
+                    )
+                    if did_backup:
+                        next_check = time.monotonic() + interval
+                        active_game_seconds = 0.0
+                    f5_listener.event.clear()
+                    last_loop_tick = time.monotonic()
 
             # 2. Автонажатие F5 раз в 7 минут активной игры
             if auto_f5_enabled and bg3_active and active_game_seconds >= auto_f5_interval:
@@ -477,7 +555,6 @@ def main() -> int:
                 last_f5_time = time.monotonic()
                 log("[Авто-F5] Прошло 7 мин. в игре — отправляю F5 для быстрого сохранения...")
                 if send_f5_keypress():
-                    f5_was_down = is_f5_pressed()
                     baseline, did_backup = handle_f5_trigger(
                         save_dir, backup_root, baseline, reason="Авто-F5"
                     )
@@ -485,6 +562,7 @@ def main() -> int:
                         next_check = time.monotonic() + interval
                 else:
                     log("[Авто-F5] Не удалось отправить F5 через SendInput.")
+                f5_listener.event.clear()
                 last_loop_tick = time.monotonic()
 
             # 3. Плановая пассивная проверка папки Savegames каждые 5 минут
@@ -504,6 +582,8 @@ def main() -> int:
     except KeyboardInterrupt:
         log("Остановлено пользователем (Ctrl+C).")
         return 0
+    finally:
+        f5_listener.stop()
 
 
 if __name__ == "__main__":
