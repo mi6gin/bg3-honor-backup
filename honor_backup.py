@@ -2,12 +2,14 @@
 BG3 Honor Mode Save Backup Watcher (Universal, Windows)
 
 Универсальный скрипт резервного копирования сохранений Baldur's Gate 3:
+- Автоматически запрашивает права администратора (для надёжной отправки F5 в игру).
 - Автоматически определяет папки LocalAppData и Документы текущего пользователя Windows.
 - При запуске сразу копирует Savegames в Documents\\HonorLow\\<время>\\Savegames.
 - Каждые 5 минут проверяет обновления относительно последнего снимка и при изменениях
   создаёт новую копию с текущим временем.
-- Отслеживает глобальное нажатие F5 (быстрое сохранение в BG3) и вне очереди ждёт
-  обновления Savegames, после чего сразу делает бэкап.
+- Каждые 7 минут, когда активно окно игры (bg3.exe / bg3_dx11.exe), сам нажимает F5
+  для быстрого сохранения и сразу делает бэкап обновлённого сейва.
+- Отслеживает ручное глобальное нажатие F5 и вне очереди делает бэкап.
 
 Зависимости: только стандартная библиотека Python 3 (pip install не требуется).
 """
@@ -16,19 +18,111 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+from ctypes import wintypes
 import os
 import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 
 VK_F5 = 0x74
-DEFAULT_INTERVAL_SECONDS = 300  # 5 минут
-F5_WAIT_TIMEOUT_SECONDS = 25.0  # сколько секунд ждать появления/изменения сейва после F5
-STABILITY_SECONDS = 2.0         # сколько секунд файлы должны не меняться перед копированием
-POLL_SLEEP_SECONDS = 0.1        # интервал опроса F5 (100 мс, нулевая нагрузка на ЦП)
-F5_DEBOUNCE_SECONDS = 2.0       # защита от дребезга/удержания F5
+SCANCODE_F5 = 0x3F
+DEFAULT_INTERVAL_SECONDS = 300         # 5 минут (пассивная проверка папки)
+DEFAULT_AUTO_F5_SECONDS = 420          # 7 минут (автонажатие F5 в активной игре)
+F5_WAIT_TIMEOUT_SECONDS = 25.0         # сколько секунд ждать появления/изменения сейва после F5
+STABILITY_SECONDS = 2.0                # сколько секунд файлы должны не меняться перед копированием
+POLL_SLEEP_SECONDS = 0.1               # интервал опроса F5 (100 мс, нулевая нагрузка на ЦП)
+F5_DEBOUNCE_SECONDS = 2.0              # защита от дребезга/удержания F5
+BG3_PROCESS_NAMES = {"bg3.exe", "bg3_dx11.exe"}
+
+
+# --- WinAPI структуры для SendInput (корректный размер 40 байт на x64) ---
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_SCANCODE = 0x0008
+ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("mi", MOUSEINPUT),
+        ("ki", KEYBDINPUT),
+        ("hi", HARDWAREINPUT),
+    ]
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("_u",)
+    _fields_ = [
+        ("type", wintypes.DWORD),
+        ("_u", _INPUT_UNION),
+    ]
+
+
+def is_admin() -> bool:
+    """Проверяет, запущен ли процесс с правами администратора Windows."""
+    if sys.platform != "win32":
+        return True
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def elevate_if_needed() -> None:
+    """Перезапускает текущий скрипт с правами администратора через UAC."""
+    if sys.platform != "win32" or is_admin():
+        return
+
+    script = str(Path(__file__).resolve())
+    params = subprocess.list2cmdline([script, *sys.argv[1:]])
+    rc = ctypes.windll.shell32.ShellExecuteW(
+        None,
+        "runas",
+        sys.executable,
+        params,
+        str(Path(script).parent),
+        1,  # SW_SHOWNORMAL
+    )
+    if rc <= 32:
+        print(
+            f"[ОШИБКА] Не удалось запросить права администратора (код {rc}). "
+            "Запустите скрипт от имени администратора вручную.",
+            flush=True,
+        )
+        sys.exit(1)
+    sys.exit(0)
 
 
 def get_documents_dir() -> Path:
@@ -53,6 +147,73 @@ def get_bg3_savegames_dir() -> Path:
     local_app_data = os.environ.get("LOCALAPPDATA")
     base = Path(local_app_data) if local_app_data else (Path.home() / "AppData" / "Local")
     return base / "Larian Studios" / "Baldur's Gate 3" / "PlayerProfiles" / "Public" / "Savegames"
+
+
+def get_foreground_process_name() -> str | None:
+    """Возвращает имя .exe процесса активного окна Windows (в нижнем регистре)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+
+        pid = wintypes.DWORD(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return None
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = ctypes.windll.kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value
+        )
+        if not handle:
+            return None
+        try:
+            size = wintypes.DWORD(1024)
+            buf = ctypes.create_unicode_buffer(size.value)
+            ok = ctypes.windll.kernel32.QueryFullProcessImageNameW(
+                handle, 0, buf, ctypes.byref(size)
+            )
+            if ok and buf.value:
+                return Path(buf.value).name.lower()
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    except Exception:
+        return None
+    return None
+
+
+def is_bg3_foreground() -> bool:
+    """True, если прямо сейчас активно окно Baldur's Gate 3."""
+    proc = get_foreground_process_name()
+    return proc in BG3_PROCESS_NAMES
+
+
+def send_f5_keypress() -> bool:
+    """Отправляет физический скан-код нажатия F5 активному окну через WinAPI SendInput."""
+    if sys.platform != "win32":
+        return False
+
+    down = INPUT(
+        type=INPUT_KEYBOARD,
+        ki=KEYBDINPUT(wVk=0, wScan=SCANCODE_F5, dwFlags=KEYEVENTF_SCANCODE, time=0, dwExtraInfo=0),
+    )
+    up = INPUT(
+        type=INPUT_KEYBOARD,
+        ki=KEYBDINPUT(
+            wVk=0,
+            wScan=SCANCODE_F5,
+            dwFlags=KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP,
+            time=0,
+            dwExtraInfo=0,
+        ),
+    )
+
+    sent_down = ctypes.windll.user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(INPUT))
+    time.sleep(0.06)
+    sent_up = ctypes.windll.user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(INPUT))
+    return sent_down == 1 and sent_up == 1
 
 
 def now_str() -> str:
@@ -83,7 +244,6 @@ def take_snapshot(save_dir: Path) -> dict[str, tuple[int, int]]:
             try:
                 st = file_path.stat()
             except OSError:
-                # Файл мог быть удалён или временно заблокирован игрой во время сохранения
                 continue
             rel = file_path.relative_to(save_dir).as_posix()
             snapshot[rel] = (st.st_size, st.st_mtime_ns)
@@ -161,37 +321,53 @@ def handle_f5_trigger(
     save_dir: Path,
     backup_root: Path,
     baseline: dict[str, tuple[int, int]],
+    reason: str = "F5",
     timeout: float = F5_WAIT_TIMEOUT_SECONDS,
 ) -> tuple[dict[str, tuple[int, int]], bool]:
     """
-    Реагирует на нажатие F5: ждёт обновления Savegames (до timeout сек),
-    затем дожидается окончания записи и делает бэкап.
-    Возвращает (новый_снимок, был_ли_сделан_бэкап).
+    Ждёт обновления Savegames (до timeout сек), затем дожидается окончания записи
+    и делает бэкап. Возвращает (новый_снимок, был_ли_сделан_бэкап).
     """
-    log("[F5] Нажата клавиша F5 — жду обновления Savegames...")
+    log(f"[{reason}] Жду обновления Savegames...")
     deadline = time.monotonic() + timeout
 
     while time.monotonic() < deadline:
         current = take_snapshot(save_dir)
         if current != baseline:
             stable_snap = wait_until_stable(save_dir)
-            make_backup(save_dir, backup_root, "F5")
+            make_backup(save_dir, backup_root, reason)
             return stable_snap, True
         time.sleep(0.5)
 
-    log("[F5] Изменений в Savegames не обнаружено — копирование пропущено.")
+    log(f"[{reason}] Изменений в Savegames не обнаружено — копирование пропущено.")
     return baseline, False
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Автоматический бэкап сохранений Baldur's Gate 3 (таймер + F5)."
+        description="Автоматический бэкап сохранений Baldur's Gate 3 (таймер + авто-F5 + ручной F5)."
     )
     parser.add_argument(
         "--interval",
         type=float,
         default=DEFAULT_INTERVAL_SECONDS,
-        help="Интервал проверки в секундах (по умолчанию: 300 = 5 минут).",
+        help="Интервал пассивной проверки папки в секундах (по умолчанию: 300 = 5 минут).",
+    )
+    parser.add_argument(
+        "--auto-f5-interval",
+        type=float,
+        default=DEFAULT_AUTO_F5_SECONDS,
+        help="Интервал автонажатия F5 при активной игре в секундах (по умолчанию: 420 = 7 минут).",
+    )
+    parser.add_argument(
+        "--no-auto-f5",
+        action="store_true",
+        help="Отключить автоматическое нажатие F5 в игре.",
+    )
+    parser.add_argument(
+        "--no-elevate",
+        action="store_true",
+        help="Не запрашивать права администратора при запуске.",
     )
     parser.add_argument(
         "--source",
@@ -215,18 +391,33 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+
+    if not args.no_elevate and not args.once:
+        elevate_if_needed()
+
     save_dir: Path = args.source if args.source is not None else get_bg3_savegames_dir()
     backup_root: Path = args.dest if args.dest is not None else (get_documents_dir() / "HonorLow")
     interval: float = max(5.0, float(args.interval))
+    auto_f5_enabled: bool = not args.no_auto_f5
+    auto_f5_interval: float = max(15.0, float(args.auto_f5_interval))
 
-    print("=" * 64)
+    admin_label = "Администратор" if is_admin() else "Обычный пользователь"
+    auto_f5_label = (
+        f"каждые {int(auto_f5_interval)} сек. (только когда активна BG3)"
+        if auto_f5_enabled
+        else "выключен"
+    )
+
+    print("=" * 68)
     print("  BG3 Honor Mode Backup Watcher (HonorLow)")
-    print("=" * 64)
+    print("=" * 68)
+    print(f"  Права    : {admin_label}")
     print(f"  Источник : {save_dir}")
     print(f"  Бэкапы   : {backup_root}")
-    print(f"  Интервал : {int(interval)} сек. (+ мгновенная реакция на F5)")
+    print(f"  Проверка : каждые {int(interval)} сек. (+ мгновенная реакция на F5)")
+    print(f"  Авто-F5  : {auto_f5_label}")
     print("  Выход    : Ctrl+C")
-    print("=" * 64)
+    print("=" * 68)
 
     if not save_dir.exists():
         log(f"Папка Savegames пока не найдена: {save_dir}")
@@ -241,24 +432,62 @@ def main() -> int:
     if args.once:
         return 0
 
-    next_check = time.monotonic() + interval
+    now = time.monotonic()
+    next_check = now + interval
+    # Считаем время активной игры (накопленные секунды, пока BG3 на переднем плане)
+    active_game_seconds = 0.0
+    last_loop_tick = now
+    was_bg3_active = False
+
     f5_was_down = is_f5_pressed()
     last_f5_time = 0.0
 
     try:
         while True:
             now = time.monotonic()
+            dt = max(0.0, now - last_loop_tick)
+            last_loop_tick = now
 
-            # Проверка глобального нажатия F5 (по переднему фронту + антидребезг)
+            bg3_active = is_bg3_foreground() if auto_f5_enabled else False
+            if auto_f5_enabled:
+                if bg3_active and not was_bg3_active:
+                    log("[Игра] Окно Baldur's Gate 3 активно — таймер авто-F5 идёт.")
+                elif not bg3_active and was_bg3_active:
+                    log("[Игра] Baldur's Gate 3 не в фокусе — авто-F5 на паузе.")
+                was_bg3_active = bg3_active
+
+                if bg3_active:
+                    active_game_seconds += dt
+
+            # 1. Проверка ручного глобального нажатия F5
             f5_down = is_f5_pressed()
             if f5_down and not f5_was_down and (now - last_f5_time >= F5_DEBOUNCE_SECONDS):
                 last_f5_time = now
-                baseline, did_backup = handle_f5_trigger(save_dir, backup_root, baseline)
+                log("[F5] Обнаружено ручное нажатие F5.")
+                baseline, did_backup = handle_f5_trigger(save_dir, backup_root, baseline, reason="F5")
                 if did_backup:
                     next_check = time.monotonic() + interval
+                    active_game_seconds = 0.0
+                last_loop_tick = time.monotonic()
             f5_was_down = f5_down
 
-            # Плановая проверка каждые N минут
+            # 2. Автонажатие F5 раз в 7 минут активной игры
+            if auto_f5_enabled and bg3_active and active_game_seconds >= auto_f5_interval:
+                active_game_seconds = 0.0
+                last_f5_time = time.monotonic()
+                log("[Авто-F5] Прошло 7 мин. в игре — отправляю F5 для быстрого сохранения...")
+                if send_f5_keypress():
+                    f5_was_down = is_f5_pressed()
+                    baseline, did_backup = handle_f5_trigger(
+                        save_dir, backup_root, baseline, reason="Авто-F5"
+                    )
+                    if did_backup:
+                        next_check = time.monotonic() + interval
+                else:
+                    log("[Авто-F5] Не удалось отправить F5 через SendInput.")
+                last_loop_tick = time.monotonic()
+
+            # 3. Плановая пассивная проверка папки Savegames каждые 5 минут
             if time.monotonic() >= next_check:
                 current = take_snapshot(save_dir)
                 if current != baseline:
@@ -269,6 +498,7 @@ def main() -> int:
                 else:
                     log("[Таймер] Изменений нет.")
                 next_check = time.monotonic() + interval
+                last_loop_tick = time.monotonic()
 
             time.sleep(POLL_SLEEP_SECONDS)
     except KeyboardInterrupt:
